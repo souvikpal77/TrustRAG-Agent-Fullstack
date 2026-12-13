@@ -398,11 +398,11 @@ export default function Layout() {
           <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-2">
             <span>TrustRAG-Agent · evidence-grounded CTI with abstention-first trust scoring.</span>
             <span className="font-mono">
-              {health?.llm_configured
-                ? health.llm_provider === "ollama"
-                  ? `Local LLM live · ${health.llm_model ?? health.llm_provider}`
-                  : `Gemini live · ${health.llm_model ?? health.llm_provider}`
-                : health?.llm_provider === "ollama"
+              {(health?.llm_configured ?? health?.gemini_configured)
+                ? (health?.llm_provider ?? "gemini") === "ollama"
+                  ? `Local LLM live · ${health?.llm_model ?? health?.llm_provider}`
+                  : `Gemini live · ${health?.llm_model ?? "gemini"}`
+                : (health?.llm_provider ?? "gemini") === "ollama"
                   ? "Local LLM not configured"
                   : "Gemini not configured"}
               {health?.offline_fallback ? " · offline fallback enabled" : ""}

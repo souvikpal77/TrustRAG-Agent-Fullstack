@@ -456,7 +456,7 @@ export default function AskPage() {
             <ShieldCheck size={11} className="text-signal-supported" /> abstention-first
           </Badge>
           <Badge className="border-white/10 bg-white/[0.04] text-slate-400">
-            <Bot size={11} className="text-brand-300" /> {meta.data?.llm_configured ? (meta.data.llm_provider === "ollama" ? `Local LLM live · ${meta.data.llm_model ?? meta.data.llm_provider}` : `Gemini live · ${meta.data.llm_model ?? meta.data.llm_provider}`) : "offline fallback"}
+            <Bot size={11} className="text-brand-300" /> {(meta.data?.llm_configured ?? meta.data?.gemini_configured) ? ((meta.data?.llm_provider ?? "gemini") === "ollama" ? `Local LLM live · ${meta.data?.llm_model ?? meta.data?.llm_provider}` : `Gemini live · ${meta.data?.llm_model ?? meta.data?.gemini_models?.[0] ?? "gemini"}`) : "offline fallback"}
           </Badge>
         </div>
       </div>
