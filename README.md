@@ -778,4 +778,4 @@ A failure means an audit row was modified, deleted, or reordered. The response i
 
 ## License
 
-No license file is included in this repository. Add one before distributing or deploying outside your organisation.
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
