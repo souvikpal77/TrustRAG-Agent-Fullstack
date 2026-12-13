@@ -50,6 +50,15 @@ const ACTOR_KEY = "trustrag.actor";
 // as a failed check after this budget.
 const HEALTH_TIMEOUT_MS = 5_000;
 
+// Local-model generation/verification can legitimately take minutes on CPU
+// inference. Bound it anyway so a lost response can never spin forever.
+const GENERATE_TIMEOUT_MS = 300_000;
+// One evaluation = 9 sequential local-model calls (3 generations + 3x
+// decompose/verify). On CPU inference that routinely exceeds 600s, so the
+// bound is 20 minutes; expiry triggers history recovery in the UI instead
+// of a silent hang.
+const EVALUATE_TIMEOUT_MS = 1_200_000;
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -112,6 +121,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   try {
     response = await fetch(`${API_BASE}${path}`, { ...init, headers });
   } catch (error) {
+    const name = error instanceof Error ? error.name : "";
+    if (name === "TimeoutError" || name === "AbortError") {
+      throw new ApiError(
+        "Request timed out waiting for the local model. Generation may still complete and save on the server — check Generation history.",
+        { status: 0, code: "timeout_error", details: error },
+      );
+    }
     throw new ApiError(
       error instanceof Error
         ? `Network error: ${error.message}`
@@ -216,12 +232,14 @@ export const api = {
     request<GenerateResponse>("/api/gemini/generate", {
       method: "POST",
       body: jsonBody(payload),
+      signal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
     }),
 
   verifyClaims: (payload: VerifyClaimsRequest) =>
     request<VerifyClaimsResponse>("/api/gemini/verify-claims", {
       method: "POST",
       body: jsonBody(payload),
+      signal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
     }),
 
   listGenerations: (params: { page?: number; page_size?: number; q?: string }) =>
@@ -301,6 +319,7 @@ export const api = {
     request<EvaluationBatchResponse>("/api/evaluation/run", {
       method: "POST",
       body: jsonBody(payload),
+      signal: AbortSignal.timeout(EVALUATE_TIMEOUT_MS),
     }),
 
   evaluationSummary: () => request<EvaluationSummaryResponse>("/api/evaluation/summary"),

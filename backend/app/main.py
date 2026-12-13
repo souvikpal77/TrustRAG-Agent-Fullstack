@@ -36,7 +36,7 @@ from app.db.base import Base
 from app.db.session import AsyncSessionLocal, dispose_engine, engine, get_db
 from app.models import __all__ as _model_registry  # noqa: F401 - registers ORM models
 from app.schemas.common import HealthResponse
-from app.services.gemini_service import get_gemini_service
+from app.services.llm_service import get_llm_service
 from app.services.mitre_service import seed_catalog
 
 logger = logging.getLogger(__name__)
@@ -47,11 +47,12 @@ configure_logging(settings.log_level)
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     logger.info(
-        "Starting %s v%s (env=%s, gemini=%s)",
+        "Starting %s v%s (env=%s, llm_provider=%s, llm=%s)",
         settings.app_name,
         settings.version,
         settings.environment,
-        "configured" if settings.gemini_enabled else "not-configured",
+        settings.llm_provider,
+        "configured" if settings.llm_configured else "not-configured",
     )
     try:
         if settings.auto_create_schema:
@@ -71,13 +72,20 @@ async def lifespan(_: FastAPI):
             await session.execute(text("SELECT 1"))
         logger.info("Database connection pool warmed")
 
-        if settings.gemini_enabled:
-            # Import/build the SDK before serving traffic so the first request
-            # cannot block the event loop (and the /health poller) for seconds.
-            warmed = await asyncio.to_thread(get_gemini_service().prewarm)
+        if settings.llm_configured:
+            # Prewarm before serving traffic: for Gemini this imports/builds
+            # the SDK off the event loop; for Ollama it is a short-timeout
+            # reachability + model-presence check. Either way the first user
+            # request (and the /health poller) cannot block on LLM setup.
+            llm = get_llm_service()
+            if settings.llm_provider == "ollama":
+                warmed = await llm.prewarm()  # type: ignore[attr-defined]
+            else:
+                warmed = await asyncio.to_thread(llm.prewarm)  # type: ignore[attr-defined]
             logger.info(
-                "Gemini client %s",
-                "pre-warmed" if warmed else "unavailable (offline fallback remains active)",
+                "LLM provider %s %s",
+                settings.llm_provider,
+                "ready" if warmed else "unavailable (offline fallback remains active)",
             )
     except Exception:
         logger.exception(

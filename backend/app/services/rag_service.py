@@ -19,7 +19,7 @@ from app.models.enums import InjectionRisk
 from app.schemas.gemini import GenerateRequest, GenerateResponse
 from app.schemas.retrieval import RetrievedChunk
 from app.schemas.trust import TrustFactors
-from app.services.gemini_service import GeminiService, get_gemini_service
+from app.services.llm_service import LLMService, get_llm_service
 from app.services.injection import assess_injection, escape_for_prompt
 from app.services.prompts import RAG_SYSTEM_INSTRUCTION, RAG_USER_TEMPLATE
 from app.services.retrieval import RetrievalService, get_retrieval_service
@@ -81,8 +81,9 @@ def _offline_extractive_answer(evidence: list[RetrievedChunk]) -> str:
             "Ingest relevant reporting or broaden the document scope."
         )
     lines = [
-        "Offline extractive mode: the Gemini API key is not configured, so no model synthesis "
-        "was performed. The following excerpts are verbatim evidence, not an analytical judgement.",
+        "Offline extractive mode: the local LLM (Ollama) is not configured or unreachable, "
+        "so no model synthesis was performed. The following excerpts are verbatim "
+        "evidence, not an analytical judgement.",
         "",
     ]
     for item in evidence[:3]:
@@ -91,8 +92,8 @@ def _offline_extractive_answer(evidence: list[RetrievedChunk]) -> str:
         lines.append(f"- [E{item.rank}] {excerpt[:700]}")
     lines.append("")
     lines.append(
-        "Analyst note: configure GOOGLE_API_KEY to enable evidence-grounded synthesis and "
-        "claim-level verification."
+        "Analyst note: start Ollama with the configured local model to enable "
+        "evidence-grounded synthesis and claim-level verification."
     )
     return "\n".join(lines)
 
@@ -102,12 +103,14 @@ class RAGService:
         self,
         config: Settings | None = None,
         retrieval: RetrievalService | None = None,
-        gemini: GeminiService | None = None,
+        llm: LLMService | None = None,
         trust: TrustEngine | None = None,
     ) -> None:
         self._settings = config or default_settings
         self._retrieval = retrieval or get_retrieval_service()
-        self._gemini = gemini or get_gemini_service()
+        self._llm = llm or get_llm_service()
+        # Backwards-compatible alias for any external callers/tests.
+        self._gemini = self._llm
         self._trust = trust or get_trust_engine()
 
     async def ask(
@@ -116,17 +119,23 @@ class RAGService:
         request: GenerateRequest,
         *,
         persist: bool = True,
+        evidence_override: list[RetrievedChunk] | None = None,
     ) -> GenerateResponse:
         started = time.perf_counter()
-        retrieval_result = await self._retrieval.search(
-            db,
-            query=request.question,
-            document_ids=request.document_ids,
-            top_k=request.top_k,
-            semantic_weight=request.semantic_weight,
-            tlp_max=request.tlp_max,
-        )
-        evidence = retrieval_result.results
+        if evidence_override is not None:
+            # Caller already ran the identical retrieval (same question,
+            # scope and weights) — reuse it instead of searching twice.
+            evidence = evidence_override
+        else:
+            retrieval_result = await self._retrieval.search(
+                db,
+                query=request.question,
+                document_ids=request.document_ids,
+                top_k=request.top_k,
+                semantic_weight=request.semantic_weight,
+                tlp_max=request.tlp_max,
+            )
+            evidence = retrieval_result.results
         injection = assess_injection(request.question, [item.text for item in evidence])
         warnings: list[str] = []
         if injection.matches:
@@ -144,16 +153,17 @@ class RAGService:
             answer = _offline_extractive_answer([])
             model_used = "abstention"
             warnings.append("No evidence retrieved; the system abstained instead of guessing.")
-        elif not self._gemini.configured:
+        elif not self._llm.configured:
             degraded = True
             answer = _offline_extractive_answer(evidence)
             model_used = "offline-extractive"
             warnings.append(
-                "Gemini is not configured; answer is a labelled extractive fallback, not model synthesis."
+                "Local LLM (Ollama) is not configured; answer is a labelled extractive "
+                "fallback, not model synthesis."
             )
             if not self._settings.allow_offline_llm_fallback:
                 raise UpstreamServiceError(
-                    "Gemini is not configured and offline fallback is disabled."
+                    "Local LLM (Ollama) is not configured and offline fallback is disabled."
                 )
         else:
             evidence_block = "\n\n".join(build_evidence_lines(evidence))
@@ -161,7 +171,7 @@ class RAGService:
                 question=request.question.strip(), evidence=evidence_block
             )
             try:
-                result = await self._gemini.generate(
+                result = await self._llm.generate(
                     prompt=prompt,
                     system_instruction=RAG_SYSTEM_INSTRUCTION,
                     model_override=request.model,
@@ -172,13 +182,13 @@ class RAGService:
             except Exception as exc:  # noqa: BLE001
                 if not self._settings.allow_offline_llm_fallback:
                     raise
-                logger.warning("Gemini generation failed; using extractive fallback: %s", exc)
+                logger.warning("LLM generation failed; using extractive fallback: %s", exc)
                 degraded = True
                 model_used = "offline-extractive"
                 answer = _offline_extractive_answer(evidence)
                 error_detail = str(exc)[:400]
                 warnings.append(
-                    "Gemini generation failed; a labelled extractive fallback was returned."
+                    "LLM generation failed; a labelled extractive fallback was returned."
                 )
 
         coverage = citation_coverage(answer, len(evidence))

@@ -29,6 +29,11 @@ class HealthResponse(BaseModel):
     database: str
     version: str
     environment: str
+    # Phase 1: llm_* are authoritative; gemini_* kept as deprecated aliases
+    # mirroring llm state so existing clients keep working during rollout.
+    llm_provider: str = "ollama"
+    llm_configured: bool = False
+    llm_model: str | None = None
     gemini_configured: bool
     offline_fallback: bool
 
@@ -37,6 +42,10 @@ class RuntimeMetaResponse(BaseModel):
     app_name: str
     version: str
     environment: str
+    llm_provider: str = "ollama"
+    llm_configured: bool = False
+    llm_model: str | None = None
+    llm_models: list[str] = Field(default_factory=list)
     gemini_configured: bool
     gemini_models: list[str]
     embedding_provider: str

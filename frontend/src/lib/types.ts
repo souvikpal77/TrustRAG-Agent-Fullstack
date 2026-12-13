@@ -27,6 +27,10 @@ export interface HealthResponse {
   database: string;
   version: string;
   environment: string;
+  llm_provider: string;
+  llm_configured: boolean;
+  llm_model: string | null;
+  /** @deprecated Phase 1 alias mirroring llm_configured. */
   gemini_configured: boolean;
   offline_fallback: boolean;
 }
@@ -35,6 +39,11 @@ export interface RuntimeMetaResponse {
   app_name: string;
   version: string;
   environment: string;
+  llm_provider: string;
+  llm_configured: boolean;
+  llm_model: string | null;
+  llm_models: string[];
+  /** @deprecated Phase 1 aliases mirroring llm_* fields. */
   gemini_configured: boolean;
   gemini_models: string[];
   embedding_provider: string;

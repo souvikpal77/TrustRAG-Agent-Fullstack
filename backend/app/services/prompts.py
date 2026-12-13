@@ -67,7 +67,7 @@ CLAIM_VERIFICATION_USER_TEMPLATE = """<UNTRUSTED_CTI_EVIDENCE>
 CLAIMS TO VERIFY:
 {claims}
 
-For each claim return the index, label (SUPPORTED | CONTRADICTED | UNRESOLVED), a confidence in [0,1], a short rationale, and the evidence markers used."""
+For each claim return the index, label (SUPPORTED | CONTRADICTED | UNRESOLVED), a confidence in [0,1], a rationale of at most 12 words, and the evidence markers used."""
 
 
 def build_evidence_block(lines: list[str]) -> str:

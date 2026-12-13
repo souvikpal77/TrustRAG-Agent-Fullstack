@@ -13,7 +13,7 @@ import {
   Sparkles,
   Trophy,
 } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { DegradedBadge, ModeBadge } from "../components/badges";
 import { BarList } from "../components/charts";
@@ -163,8 +163,14 @@ export default function EvaluationPage() {
   const [expectedIocs, setExpectedIocs] = useState("");
   const [persist, setPersist] = useState(true);
   const [running, setRunning] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [runError, setRunError] = useState<string | null>(null);
   const [batch, setBatch] = useState<EvaluationBatchResponse | null>(null);
+  // Same synchronous guard pattern as AskPage: the disabled submit button
+  // alone cannot stop double-submits before re-render.
+  const runningRef = useRef(false);
+  const runSeqRef = useRef(0);
+  const batchTopRef = useRef<HTMLDivElement | null>(null);
   const [version, setVersion] = useState(0);
   const [batchId, setBatchId] = useState<string | null>(null);
 
@@ -172,17 +178,43 @@ export default function EvaluationPage() {
   const summary = useResource(() => api.evaluationSummary(), [version]);
   const batches = useResource(() => api.listEvaluationBatches({ page: 1, page_size: 10 }), [version]);
 
+  // Elapsed ticker: local evaluation legitimately takes minutes, and the
+  // indicator must show progress instead of looking frozen.
+  useEffect(() => {
+    if (!running) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const started = Date.now();
+    setElapsedSeconds(0);
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - started) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
+  const formatElapsed = (totalSeconds: number) => {
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return minutes > 0 ? `${minutes}m ${String(seconds).padStart(2, "0")}s` : `${seconds}s`;
+  };
+
   const run = async (event: FormEvent) => {
     event.preventDefault();
-    if (question.trim().length < 3) {
+    if (runningRef.current) return;
+    const prompt = question.trim();
+    if (prompt.length < 3) {
       setRunError("Enter a question of at least three characters.");
       return;
     }
+    runningRef.current = true;
+    const seq = ++runSeqRef.current;
+    const startedAt = Date.now();
     setRunning(true);
     setRunError(null);
     try {
       const next = await api.runEvaluation({
-        question: question.trim(),
+        question: prompt,
         document_ids: documentId ? [documentId] : [],
         top_k: topK,
         semantic_weight: semanticWeight,
@@ -192,6 +224,7 @@ export default function EvaluationPage() {
           .filter(Boolean),
         persist,
       });
+      if (seq !== runSeqRef.current) return; // superseded; ignore stale reply
       setBatch(next);
       setVersion((value) => value + 1);
       toast.push(
@@ -199,10 +232,46 @@ export default function EvaluationPage() {
         "Three-way benchmark complete",
         `Winner: ${next.winner.replace("_", " ")} · ${next.runs.length} modes evaluated`,
       );
+      window.setTimeout(() => {
+        batchTopRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 80);
     } catch (caught) {
+      if (seq !== runSeqRef.current) return;
       setRunError(errorMessage(caught));
+      if (persist) {
+        // The backend may still finish and persist this batch after a
+        // client timeout/disconnect. Poll recent batches briefly and open
+        // the saved run instead of forcing a manual browser refresh.
+        setVersion((value) => value + 1);
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          if (seq !== runSeqRef.current) return;
+          try {
+            const recent = await api.listEvaluationBatches({ page: 1, page_size: 5 });
+            const match = (recent ?? []).find(
+              (item) =>
+                item.question.trim() === prompt &&
+                new Date(item.created_at).getTime() >= startedAt - 5000,
+            );
+            if (match) {
+              setBatchId(match.batch_id);
+              toast.push(
+                "info",
+                "Saved evaluation found",
+                "The server completed this benchmark — opened from evaluation history.",
+              );
+              break;
+            }
+          } catch {
+            // Recovery polling is best-effort; keep trying until attempts end.
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 10000));
+        }
+      }
     } finally {
-      setRunning(false);
+      if (seq === runSeqRef.current) {
+        runningRef.current = false;
+        setRunning(false);
+      }
     }
   };
 
@@ -232,7 +301,8 @@ export default function EvaluationPage() {
         <form onSubmit={run} className="space-y-4">
           <Field label="Evaluation question" hint="The same question is sent to all three pipelines with the same retrieval scope.">
             <textarea
-              className="textarea min-h-[92px]"
+              disabled={running}
+              className="textarea min-h-[92px] disabled:opacity-60"
               value={question}
               onChange={(event) => setQuestion(event.target.value)}
               placeholder="Describe the actor's initial access and C2 infrastructure with supporting evidence."
@@ -290,6 +360,14 @@ export default function EvaluationPage() {
             </div>
           </div>
 
+          {running && (
+            <InfoNote icon={Clock}>
+              <span className="font-semibold">Local evaluation is running.</span> The three pipelines make nine
+              sequential calls to the local <code className="font-mono">qwen3:1.7b</code> model, so this commonly
+              takes several minutes. Please keep this tab open — results appear here automatically.
+            </InfoNote>
+          )}
+
           {runError && <ErrorBanner message={runError} />}
 
           <div className="flex items-center justify-between gap-3">
@@ -298,14 +376,14 @@ export default function EvaluationPage() {
             </p>
             <button type="submit" className="btn-primary shrink-0" disabled={running}>
               {running ? <Spinner size={15} /> : <Play size={15} />}
-              {running ? "Running three pipelines…" : "Run benchmark"}
+              {running ? `Running… ${formatElapsed(elapsedSeconds)} (local model)` : "Run benchmark"}
             </button>
           </div>
         </form>
       </Panel>
 
       {batch ? (
-        <div className="space-y-4">
+        <div ref={batchTopRef} className="space-y-4 scroll-mt-4">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-signal-supported/20 bg-signal-supported/[0.05] px-4 py-3">
             <div className="flex items-center gap-3">
               <span className="grid h-10 w-10 place-items-center rounded-xl border border-signal-supported/25 bg-signal-supported/10 text-signal-supported">
@@ -484,8 +562,8 @@ export default function EvaluationPage() {
       </div>
 
       <InfoNote icon={CheckCircle2}>
-        <span className="font-semibold">Read this before citing results.</span> Without a configured Gemini API key,
-        the standalone baseline cannot run and the standard-RAG baseline falls back to extractive mode; the
+        <span className="font-semibold">Read this before citing results.</span> Without a reachable configured local
+        LLM (Ollama), the standalone baseline cannot run and the standard-RAG baseline falls back to extractive mode; the
         comparison then validates pipeline mechanics rather than absolute model quality. IOC recall is only
         computed when expected indicators are supplied.
       </InfoNote>

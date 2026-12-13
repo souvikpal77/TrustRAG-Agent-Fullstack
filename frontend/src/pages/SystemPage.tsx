@@ -68,7 +68,8 @@ export default function SystemPage() {
   const health = useResource(() => api.health(), []);
   const meta = useResource(() => api.meta(), []);
 
-  const geminiReady = health.data?.gemini_configured ?? false;
+  const llmReady = health.data?.llm_configured ?? health.data?.gemini_configured ?? false;
+  const llmLabel = health.data?.llm_model ?? health.data?.llm_provider ?? "llm";
   const offline = health.data?.offline_fallback ?? false;
   const weights: TrustWeights | null = meta.data?.trust.weights ?? null;
   const weightEntries = weights
@@ -142,12 +143,12 @@ export default function SystemPage() {
           </div>
         </div>
         <div className="panel flex items-center gap-3 p-4">
-          <span className={cn("grid h-9 w-9 place-items-center rounded-lg border", geminiReady ? "border-signal-supported/20 bg-signal-supported/10 text-signal-supported" : "border-signal-review/20 bg-signal-review/10 text-signal-review")}>
+          <span className={cn("grid h-9 w-9 place-items-center rounded-lg border", llmReady ? "border-signal-supported/20 bg-signal-supported/10 text-signal-supported" : "border-signal-review/20 bg-signal-review/10 text-signal-review")}>
             <KeyRound size={17} />
           </span>
           <div>
-            <p className="text-[10.5px] font-semibold uppercase tracking-[0.13em] text-slate-500">Gemini</p>
-            <p className="text-sm font-semibold text-slate-100">{geminiReady ? "Configured server-side" : "Not configured"}</p>
+            <p className="text-[10.5px] font-semibold uppercase tracking-[0.13em] text-slate-500">LLM provider · {health.data?.llm_provider ?? "—"}</p>
+            <p className="text-sm font-semibold text-slate-100">{llmReady ? `Configured · ${llmLabel}` : "Not configured"}</p>
           </div>
         </div>
         <div className="panel flex items-center gap-3 p-4">
@@ -161,11 +162,22 @@ export default function SystemPage() {
         </div>
       </div>
 
-      {!geminiReady && (
+      {!llmReady && (
         <InfoNote tone="warning" icon={AlertTriangle}>
-          <span className="font-semibold">No Gemini API key is configured on the server.</span> Generation runs in
-          clearly labelled degraded extractive mode, and the standalone evaluation baseline is unavailable. Set{" "}
-          <code className="font-mono">GOOGLE_API_KEY</code> on the backend and restart to enable live model calls.
+          <span className="font-semibold">No LLM is configured on the server.</span> Generation runs in
+          clearly labelled degraded extractive mode, and the standalone evaluation baseline is unavailable.{" "}
+          {health.data?.llm_provider === "ollama" ? (
+            <>
+              Start Ollama with <code className="font-mono">qwen3:1.7b</code> pulled and set{" "}
+              <code className="font-mono">OLLAMA_BASE_URL</code>/<code className="font-mono">OLLAMA_MODEL</code> on
+              the backend, then restart to enable live model calls.
+            </>
+          ) : (
+            <>
+              Set <code className="font-mono">GOOGLE_API_KEY</code> on the backend and restart to enable live
+              model calls.
+            </>
+          )}
         </InfoNote>
       )}
 
@@ -189,12 +201,12 @@ export default function SystemPage() {
               </dl>
 
               <div>
-                <p className="label">Gemini fallback chain</p>
+                <p className="label">LLM provider · {meta.data.llm_provider}</p>
                 <div className="flex flex-wrap gap-1.5">
-                  {meta.data.gemini_models.length === 0 ? (
+                  {meta.data.llm_models.length === 0 ? (
                     <span className="text-xs text-slate-500">No models configured.</span>
                   ) : (
-                    meta.data.gemini_models.map((modelName, index) => (
+                    meta.data.llm_models.map((modelName, index) => (
                       <span key={modelName} className="chip px-2 py-1 font-mono text-[10.5px]">
                         <span className="text-slate-600">{index + 1}</span> {modelName}
                       </span>
@@ -205,7 +217,8 @@ export default function SystemPage() {
 
               <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5 text-[11px] leading-relaxed text-slate-500">
                 Embedding provider <span className="font-mono text-slate-300">{meta.data.embedding_provider}</span>.
-                The offline feature-hashing embedder keeps ingestion fully local; Gemini embeddings are optional.
+                The offline feature-hashing embedder keeps ingestion fully local; no external embedding API is
+                used while the local Ollama provider is selected.
               </div>
             </div>
           ) : null}
@@ -333,7 +346,7 @@ export default function SystemPage() {
                 <Badge className="border-white/10 bg-white/[0.04] text-slate-400">React + Vite</Badge>
                 <Badge className="border-white/10 bg-white/[0.04] text-slate-400">FastAPI</Badge>
                 <Badge className="border-white/10 bg-white/[0.04] text-slate-400">PostgreSQL</Badge>
-                <Badge className="border-white/10 bg-white/[0.04] text-slate-400">google-genai</Badge>
+                <Badge className="border-white/10 bg-white/[0.04] text-slate-400">{`${meta.data?.llm_provider ?? "llm"} · ${meta.data?.llm_model ?? ""}`}</Badge>
               </div>
             </div>
           </Panel>

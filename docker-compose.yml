@@ -35,6 +35,11 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-trustrag}:${POSTGRES_PASSWORD:-trustrag_dev_password}@db:5432/${POSTGRES_DB:-trustrag}
       DB_ECHO: ${DB_ECHO:-false}
       AUTO_CREATE_SCHEMA: "false"
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:1.7b}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-8192}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
       GEMINI_MODELS: ${GEMINI_MODELS:-gemini-3.5-flash-lite,gemini-3.8-flash}
       GEMINI_TEMPERATURE: ${GEMINI_TEMPERATURE:-0.2}
@@ -59,6 +64,8 @@ services:
       SEED_MITRE: ${SEED_MITRE:-true}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       db:
         condition: service_healthy

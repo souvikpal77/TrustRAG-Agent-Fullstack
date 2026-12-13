@@ -23,9 +23,9 @@ _HEALTH_DB_TIMEOUT_SECONDS = 2.0
 async def health(db: AsyncSession = Depends(get_db)) -> HealthResponse:
     """Liveness probe.
 
-    Only a bounded ``SELECT 1`` is executed. This handler never calls Gemini or
-    any other external service, so an in-flight LLM request can never delay the
-    frontend's health poller.
+    Only a bounded ``SELECT 1`` is executed. This handler never calls the LLM
+    (Ollama/Gemini) or any other external service, so an in-flight LLM request
+    can never delay the frontend's health poller.
     """
     database = "ok"
     try:
@@ -40,7 +40,11 @@ async def health(db: AsyncSession = Depends(get_db)) -> HealthResponse:
         database=database,
         version=settings.version,
         environment=settings.environment,
-        gemini_configured=settings.gemini_enabled,
+        # Env-based only: never probe the LLM here (see docstring above).
+        llm_provider=settings.llm_provider,
+        llm_configured=settings.llm_configured,
+        llm_model=settings.llm_model_list[0] if settings.llm_model_list else None,
+        gemini_configured=settings.llm_configured,
         offline_fallback=settings.allow_offline_llm_fallback,
     )
 
@@ -59,8 +63,12 @@ async def meta(db: AsyncSession = Depends(get_db)) -> RuntimeMetaResponse:
         app_name=settings.app_name,
         version=settings.version,
         environment=settings.environment,
-        gemini_configured=settings.gemini_enabled,
-        gemini_models=settings.gemini_model_list,
+        llm_provider=settings.llm_provider,
+        llm_configured=settings.llm_configured,
+        llm_model=settings.llm_model_list[0] if settings.llm_model_list else None,
+        llm_models=settings.llm_model_list,
+        gemini_configured=settings.llm_configured,
+        gemini_models=settings.llm_model_list,
         embedding_provider=settings.embedding_provider,
         chunking={
             "chunk_size": settings.chunk_size,

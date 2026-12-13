@@ -74,6 +74,22 @@ class Settings(BaseSettings):
     gemini_max_retries: int = Field(default=2, ge=0, le=5)
     allow_offline_llm_fallback: bool = True
 
+    # --------------------------------------------------------------- llm provider
+    # Production-safe default is Gemini (Render has no local Ollama). The
+    # local development configuration (backend/.env, git-ignored) explicitly
+    # sets LLM_PROVIDER=ollama with qwen3:1.7b; when ollama is selected no
+    # Gemini call is ever made (including embeddings). Never point a hosted
+    # deployment at a localhost Ollama URL.
+    llm_provider: Literal["ollama", "gemini"] = "gemini"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen3:1.7b"
+    ollama_temperature: float = Field(default=0.2, ge=0.0, le=1.0)
+    ollama_max_output_tokens: int = Field(default=2048, ge=256, le=16384)
+    ollama_timeout_seconds: int = Field(default=120, ge=5, le=300)
+    ollama_max_retries: int = Field(default=1, ge=0, le=5)
+    ollama_num_ctx: int = Field(default=8192, ge=1024, le=32768)
+    ollama_keep_alive: str = "5m"
+
     # ------------------------------------------------------------ retrieval
     retrieval_default_top_k: int = Field(default=8, ge=1, le=50)
     retrieval_semantic_weight: float = Field(default=0.6, ge=0.0, le=1.0)
@@ -158,6 +174,27 @@ class Settings(BaseSettings):
     @property
     def gemini_enabled(self) -> bool:
         return bool(self.google_api_key)
+
+    @property
+    def llm_configured(self) -> bool:
+        """Whether the selected provider has the configuration it needs.
+
+        For Ollama this is settings-based (provider selected + model named);
+        runtime reachability is verified separately by the provider prewarm
+        and surfaces at generation time as a labelled degraded fallback.
+        """
+        if self.llm_provider == "ollama":
+            return bool((self.ollama_base_url or "").strip()) and bool(
+                (self.ollama_model or "").strip()
+            )
+        return self.gemini_enabled
+
+    @property
+    def llm_model_list(self) -> list[str]:
+        if self.llm_provider == "ollama":
+            model = (self.ollama_model or "").strip()
+            return [model] if model else []
+        return self.gemini_model_list
 
     @property
     def max_upload_bytes(self) -> int:

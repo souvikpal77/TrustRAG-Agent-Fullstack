@@ -16,7 +16,7 @@ import {
   Sparkles,
   XCircle,
 } from "lucide-react";
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import {
   DegradedBadge,
@@ -253,8 +253,16 @@ export default function AskPage() {
   const [model, setModel] = useState("");
   const [persist, setPersist] = useState(true);
   const [generating, setGenerating] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<GenerateResponse | null>(null);
+  // Synchronous guards: state alone cannot stop Ctrl+Enter / example-chip
+  // re-entry while a generation is in flight (the submit button's disabled
+  // attribute does not cover those paths).
+  const generatingRef = useRef(false);
+  const verifyingRef = useRef(false);
+  const generateSeqRef = useRef(0);
+  const resultTopRef = useRef<HTMLDivElement | null>(null);
 
   const [verification, setVerification] = useState<VerifyClaimsResponse | null>(null);
   const [verifying, setVerifying] = useState(false);
@@ -304,13 +312,31 @@ export default function AskPage() {
     [weights],
   );
 
+  // Elapsed-time ticker so the loading state honestly reflects a slow local
+  // model instead of looking frozen.
+  useEffect(() => {
+    if (!generating) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const started = Date.now();
+    setElapsedSeconds(0);
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - started) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [generating]);
+
   const generate = async (event?: FormEvent, override?: string) => {
     event?.preventDefault();
+    if (generatingRef.current) return;
     const prompt = (override ?? question).trim();
     if (prompt.length < 3) {
       setError("Enter a question of at least three characters.");
       return;
     }
+    generatingRef.current = true;
+    const seq = ++generateSeqRef.current;
     setGenerating(true);
     setError(null);
     setVerification(null);
@@ -326,20 +352,47 @@ export default function AskPage() {
         persist,
         model: model || null,
       });
+      if (seq !== generateSeqRef.current) return; // superseded; ignore stale reply
       setResult(next);
       if (next.generation_id) void history.reload(true);
+      toast.push("success", "Answer ready", "Grounded answer generated — scroll down for evidence and trust detail.");
+      window.setTimeout(() => {
+        resultTopRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 80);
       if (next.injection.risk !== "LOW") {
         toast.push("info", `${next.injection.risk} injection risk`, "Review the flagged evidence before trusting this answer.");
       }
     } catch (caught) {
+      if (seq !== generateSeqRef.current) return;
       setError(errorMessage(caught));
+      if (persist) {
+        // The server may have completed and saved the generation even if the
+        // response was lost/timed out in transit. Resync from history instead
+        // of forcing a browser refresh, and open the saved run if found.
+        void history.reload(true);
+        try {
+          const recent = await api.listGenerations({ page: 1, page_size: 1, q: prompt.slice(0, 200) });
+          const latest = recent.items?.[0];
+          const ageMs = latest ? Date.now() - new Date(latest.created_at).getTime() : Infinity;
+          if (latest && latest.question.trim() === prompt && ageMs < 10 * 60 * 1000) {
+            setHistoryId(latest.id);
+            toast.push("info", "Saved generation found", "The server completed this generation — opened from generation history.");
+          }
+        } catch {
+          // Recovery is best-effort; the error banner above remains authoritative.
+        }
+      }
     } finally {
-      setGenerating(false);
+      if (seq === generateSeqRef.current) {
+        generatingRef.current = false;
+        setGenerating(false);
+      }
     }
   };
 
   const verify = async () => {
-    if (!result) return;
+    if (!result || verifyingRef.current) return;
+    verifyingRef.current = true;
     setVerifying(true);
     setVerifyError(null);
     try {
@@ -363,6 +416,7 @@ export default function AskPage() {
     } catch (caught) {
       setVerifyError(errorMessage(caught));
     } finally {
+      verifyingRef.current = false;
       setVerifying(false);
     }
   };
@@ -402,7 +456,7 @@ export default function AskPage() {
             <ShieldCheck size={11} className="text-signal-supported" /> abstention-first
           </Badge>
           <Badge className="border-white/10 bg-white/[0.04] text-slate-400">
-            <Bot size={11} className="text-brand-300" /> {meta.data?.gemini_configured ? "Gemini live" : "offline fallback"}
+            <Bot size={11} className="text-brand-300" /> {meta.data?.llm_configured ? (meta.data.llm_provider === "ollama" ? `Local LLM live · ${meta.data.llm_model ?? meta.data.llm_provider}` : `Gemini live · ${meta.data.llm_model ?? meta.data.llm_provider}`) : "offline fallback"}
           </Badge>
         </div>
       </div>
@@ -411,7 +465,8 @@ export default function AskPage() {
         <form onSubmit={generate} className="space-y-4">
           <Field label="Analyst question" hint="Use concrete entities, time windows and TTPs for sharper evidence retrieval.">
             <textarea
-              className="textarea min-h-[110px]"
+              disabled={generating}
+              className="textarea min-h-[110px] disabled:opacity-60"
               value={question}
               onChange={(event) => setQuestion(event.target.value)}
               placeholder="What infrastructure and execution techniques did the actor use, and how confident is the evidence?"
@@ -430,7 +485,8 @@ export default function AskPage() {
               <button
                 key={example}
                 type="button"
-                className="chip max-w-full text-left text-[10.5px] text-slate-400 transition hover:border-brand-400/30 hover:text-brand-200"
+                disabled={generating}
+                className="chip max-w-full text-left text-[10.5px] text-slate-400 transition hover:border-brand-400/30 hover:text-brand-200 disabled:opacity-50"
                 onClick={() => {
                   setQuestion(example);
                   void generate(undefined, example);
@@ -472,10 +528,10 @@ export default function AskPage() {
                 ))}
               </select>
             </Field>
-            <Field label="Model" hint="Falls back through the configured Gemini chain.">
+            <Field label="Model" hint="Model configured on the server.">
               <select className="select" value={model} onChange={(event) => setModel(event.target.value)}>
-                <option value="">Auto (fallback chain)</option>
-                {(meta.data?.gemini_models ?? []).map((name) => (
+                <option value="">Auto (server default)</option>
+                {(meta.data?.llm_models ?? []).map((name) => (
                   <option key={name} value={name}>
                     {name}
                   </option>
@@ -507,7 +563,7 @@ export default function AskPage() {
             </label>
             <button type="submit" className="btn-primary ml-auto" disabled={generating}>
               {generating ? <Spinner size={15} /> : <Send size={15} />}
-              {generating ? "Retrieving and generating…" : "Generate grounded answer"}
+              {generating ? `Generating… ${elapsedSeconds}s (local model)` : "Generate grounded answer"}
             </button>
           </div>
         </form>
@@ -605,7 +661,7 @@ export default function AskPage() {
         </div>
       ) : (
         <>
-          <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+          <div ref={resultTopRef} className="grid scroll-mt-4 gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
             <div className="space-y-4">
               <Panel
                 title="Grounded answer"

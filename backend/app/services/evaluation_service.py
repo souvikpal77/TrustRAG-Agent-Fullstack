@@ -29,7 +29,7 @@ from app.services.claim_service import (
     evidence_from_retrieved,
     get_claim_verifier,
 )
-from app.services.gemini_service import GeminiService, get_gemini_service
+from app.services.llm_service import LLMService, get_llm_service
 from app.services.prompts import (
     STANDALONE_SYSTEM_INSTRUCTION,
     STANDARD_RAG_SYSTEM_INSTRUCTION,
@@ -48,8 +48,8 @@ from app.services.trust_service import TrustEngine, get_trust_engine
 logger = logging.getLogger(__name__)
 
 _STANDALONE_OFFLINE = (
-    "Standalone model unavailable: no GOOGLE_API_KEY is configured on the server. "
-    "This baseline requires an LLM and cannot be evaluated offline."
+    "Standalone model unavailable: the local LLM (Ollama) is not configured or unreachable "
+    "on the server. This baseline requires an LLM and cannot be evaluated offline."
 )
 
 
@@ -64,17 +64,21 @@ class EvaluationService:
         self,
         config: Settings | None = None,
         retrieval: RetrievalService | None = None,
-        gemini: GeminiService | None = None,
+        llm: LLMService | None = None,
         rag: RAGService | None = None,
         claim_verifier: ClaimVerifier | None = None,
         trust: TrustEngine | None = None,
     ) -> None:
         self._settings = config or default_settings
         self._retrieval = retrieval or get_retrieval_service()
-        self._gemini = gemini or get_gemini_service()
+        self._llm = llm or get_llm_service()
+        self._gemini = self._llm  # backwards-compatible alias
         self._rag = rag or get_rag_service()
         self._verifier = claim_verifier or get_claim_verifier()
         self._trust = trust or get_trust_engine()
+        # Cache for logically identical verifications within/across runs
+        # (same answer + same evidence + same question => same outcome).
+        self._verify_cache: dict[tuple, VerificationOutcome] = {}
 
     async def run(
         self, db: AsyncSession, request: EvaluationRequest
@@ -105,9 +109,9 @@ class EvaluationService:
 
         # ------------------------------------------------------------ standalone
         standalone_started = time.perf_counter()
-        if self._gemini.configured:
+        if self._llm.configured:
             try:
-                standalone_result = await self._gemini.generate(
+                standalone_result = await self._llm.generate(
                     prompt=request.question,
                     system_instruction=STANDALONE_SYSTEM_INSTRUCTION,
                 )
@@ -125,7 +129,7 @@ class EvaluationService:
             standalone_answer = _STANDALONE_OFFLINE
             standalone_model = "unavailable"
             standalone_degraded = True
-            notes.append("Standalone baseline is unavailable without a Gemini API key.")
+            notes.append("Standalone baseline is unavailable without a reachable local LLM.")
 
         standalone_latency = (time.perf_counter() - standalone_started) * 1000
         standalone_verification = await self._verify(
@@ -148,9 +152,9 @@ class EvaluationService:
 
         # ---------------------------------------------------------- standard RAG
         standard_started = time.perf_counter()
-        if self._gemini.configured:
+        if self._llm.configured:
             try:
-                standard_result = await self._gemini.generate(
+                standard_result = await self._llm.generate(
                     prompt=STANDARD_RAG_USER_TEMPLATE.format(
                         evidence=_standard_evidence_block(evidence) or "(no context)",
                         question=request.question,
@@ -205,6 +209,7 @@ class EvaluationService:
                     persist=False,
                 ),
                 persist=False,
+                evidence_override=evidence,
             )
             trustrag_answer = trustrag_response.answer
             trustrag_model = trustrag_response.model_used
@@ -258,10 +263,10 @@ class EvaluationService:
                 run.mode is EvaluationMode.TRUSTRAG,
             ),
         ).mode.value
-        if self._gemini.configured is False:
+        if self._llm.configured is False:
             notes.append(
-                "Gemini is not configured: this run validates the pipeline mechanics, not "
-                "absolute model quality. Configure GOOGLE_API_KEY for a meaningful benchmark."
+                "Local LLM (Ollama) is not configured: this run validates the pipeline "
+                "mechanics, not absolute model quality. Start Ollama for a meaningful benchmark."
             )
 
         if request.persist:
@@ -302,12 +307,25 @@ class EvaluationService:
     async def _verify(
         self, answer: str, evidence: list[RetrievedChunk], question: str
     ) -> VerificationOutcome:
-        return await self._verifier.verify(
+        key = (
+            answer,
+            question,
+            tuple((str(item.chunk_id), item.text) for item in evidence),
+        )
+        cached = self._verify_cache.get(key)
+        if cached is not None:
+            logger.info("Reusing cached verification for identical answer+evidence")
+            return cached
+        outcome = await self._verifier.verify(
             answer=answer,
             evidence=evidence_from_retrieved(evidence),
             question=question,
             persist=False,
         )
+        if len(self._verify_cache) >= 16:
+            self._verify_cache.clear()
+        self._verify_cache[key] = outcome
+        return outcome
 
     def _build_run(
         self,

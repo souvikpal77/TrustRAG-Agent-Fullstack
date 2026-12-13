@@ -102,7 +102,17 @@ class EmbeddingService:
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        if self.provider == "gemini":
+        if self.provider == "gemini" and self._settings.llm_provider != "gemini":
+            # Phase 1 (local Ollama): Gemini embedding calls are disabled so
+            # the configured local provider never reaches an external API.
+            # Hashing embeddings remain the default and keep stored vector
+            # dimensions compatible with the existing corpus.
+            logger.warning(
+                "EMBEDDING_PROVIDER=gemini is ignored while LLM_PROVIDER=%s; "
+                "using deterministic hashing embeddings",
+                self._settings.llm_provider,
+            )
+        elif self.provider == "gemini":
             vectors = await self._embed_with_gemini(texts)
             if vectors is not None:
                 return vectors

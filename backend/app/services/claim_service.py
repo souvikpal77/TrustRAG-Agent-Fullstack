@@ -18,7 +18,7 @@ from app.models.enums import InjectionRisk, VerificationStatus
 from app.schemas.gemini import ClaimOut, VerificationSummary
 from app.schemas.retrieval import RetrievedChunk
 from app.services.embeddings import EmbeddingService, get_embedding_service
-from app.services.gemini_service import GeminiService, get_gemini_service
+from app.services.llm_service import LLMService, get_llm_service
 from app.services.injection import escape_for_prompt
 from app.services.prompts import (
     CLAIM_DECOMPOSITION_SYSTEM,
@@ -144,12 +144,13 @@ class ClaimVerifier:
     def __init__(
         self,
         config: Settings | None = None,
-        gemini: GeminiService | None = None,
+        llm: LLMService | None = None,
         embedder: EmbeddingService | None = None,
         trust: TrustEngine | None = None,
     ) -> None:
         self._settings = config or default_settings
-        self._gemini = gemini or get_gemini_service()
+        self._llm = llm or get_llm_service()
+        self._gemini = self._llm  # backwards-compatible alias
         self._embedder = embedder or get_embedding_service()
         self._trust = trust or get_trust_engine()
 
@@ -158,9 +159,9 @@ class ClaimVerifier:
     ) -> tuple[list[tuple[str, list[str]]], str, bool]:
         """Return (claims with markers, model_used, degraded)."""
         limit = self._settings.max_claims_per_answer
-        if self._gemini.configured:
+        if self._llm.configured:
             try:
-                result = await self._gemini.generate(
+                result = await self._llm.generate(
                     prompt=answer[:12000],
                     system_instruction=CLAIM_DECOMPOSITION_SYSTEM.format(max_claims=limit),
                     temperature=0.0,
@@ -185,7 +186,7 @@ class ClaimVerifier:
                         break
                 return claims, result.model, False
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Claim decomposition via Gemini failed: %s", exc)
+                logger.warning("Claim decomposition via LLM failed: %s", exc)
 
         return [(claim, []) for claim in _heuristic_claims(answer, limit)], "heuristic", True
 
@@ -196,7 +197,7 @@ class ClaimVerifier:
         *,
         model_override: str | None,
     ) -> tuple[dict[int, _RawVerification], str, bool]:
-        if not self._gemini.configured or not claim_texts:
+        if not self._llm.configured or not claim_texts:
             return {}, "heuristic", True
         evidence_block = "\n\n".join(
             f"[{item.marker}] {item.document_title}\n{escape_for_prompt(item.text, max_chars=4000)}"
@@ -209,7 +210,7 @@ class ClaimVerifier:
             evidence=evidence_block, claims=numbered
         )
         try:
-            result = await self._gemini.generate(
+            result = await self._llm.generate(
                 prompt=prompt,
                 system_instruction=CLAIM_VERIFICATION_SYSTEM,
                 temperature=0.0,
