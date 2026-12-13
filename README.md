@@ -58,7 +58,7 @@ TrustRAG-Agent implements that workflow end to end: FastAPI + PostgreSQL backend
 │      │              └── IOC extraction        └── hybrid retrieval    │
 │      │              └── ATT&CK candidate mapping                      │
 │      │                                                                │
-│  /generate ──► TLP-gated hybrid search ──► injection scan ──► Gemini  │
+│  /generate ──► TLP-gated hybrid search ──► injection scan ──► LLM     │
 │      │                                                                │
 │      ├──► claim decomposition ──► strict entailment verification      │
 │      ├──► six-factor trust engine ──► ANSWER / REVIEW / ABSTAIN       │
@@ -79,12 +79,20 @@ TrustRAG-Agent implements that workflow end to end: FastAPI + PostgreSQL backend
 ### Backend modules
 
 - `app/api/routers/` — thin HTTP layer with dependency-injected sessions and actors.
-- `app/services/` — ingestion, chunking, embeddings, BM25 + semantic retrieval, Gemini client, RAG orchestration, claim verification, trust engine, IOC extraction, MITRE mapping, evaluation, dashboard aggregation, audit chain.
+- `app/services/` — ingestion, chunking, embeddings, BM25 + semantic retrieval, LLM provider clients (Gemini in production, local Ollama in development), RAG orchestration, claim verification, trust engine, IOC extraction, MITRE mapping, evaluation, dashboard aggregation, audit chain.
 - `app/models/` — SQLAlchemy 2 declarative models with foreign keys and indexes.
 - `app/schemas/` — Pydantic request/response contracts.
 - `alembic/` — async Alembic environment and the initial PostgreSQL migration.
 
 ---
+
+### LLM provider abstraction (local vs production)
+
+All model-dependent paths — RAG generation, claim decomposition, claim verification, and the three evaluation modes — call one provider factory (`backend/app/services/llm_service.py`), never an SDK directly:
+
+- **Local development:** `LLM_PROVIDER=ollama` (in the git-ignored `backend/.env`) routes inference to a locally running Ollama server (`OLLAMA_BASE_URL=http://localhost:11434`, `OLLAMA_MODEL=qwen3:1.7b`) over HTTPX. No external inference API is called; hashing embeddings remain the default and Gemini embeddings are blocked in this mode.
+- **Production:** the code default is `LLM_PROVIDER=gemini` (Render environment), using the official `google-genai` SDK with its ordered model fallback chain. Render cannot reach a laptop-local Ollama, so production must never be configured with `OLLAMA_BASE_URL=http://localhost:11434`.
+- Switching environments never touches code: only the server-side environment variables differ. The Gemini implementation is retained in-tree as the production provider and rollback path. Degraded extractive/heuristic fallbacks are always labelled (`degraded: true`) and are never presented as model output.
 
 ## Feature overview
 
@@ -93,7 +101,7 @@ TrustRAG-Agent implements that workflow end to end: FastAPI + PostgreSQL backend
 | **Ingestion** | PDF (`pypdf`/`pdfplumber`), TXT, Markdown; SHA-256 content hashing; TLP WHITE/GREEN/AMBER/RED; provenance and authority metadata; duplicate detection by digest |
 | **Chunking** | Section-header detection (Markdown, numbered, ALL-CAPS, known CTI headings), breadcrumb headers, page references, sliding windows with configurable overlap |
 | **Retrieval** | Dual-vector hybrid search: Okapi BM25 keyword scoring + cosine semantic similarity; configurable blend; TLP clearance ceiling; document scoping; page/section-aware evidence |
-| **Generation** | Google Gemini via the official `google-genai` SDK; ordered multi-model fallback; strict `<UNTRUSTED_CTI_EVIDENCE>` boundaries; citation markers `[E1]`, `[E2]`; `INSUFFICIENT_EVIDENCE` fallback |
+| **Generation** | Provider-abstracted LLM inference via `llm_service` factory — Google Gemini (`google-genai` SDK, ordered fallback chain) in production, local Ollama (`qwen3:1.7b`, HTTPX) in development; strict `<UNTRUSTED_CTI_EVIDENCE>` boundaries; citation markers `[E1]`, `[E2]`; `INSUFFICIENT_EVIDENCE` fallback |
 | **Verification** | Atomic claim decomposition; three-state entailment (`SUPPORTED` / `CONTRADICTED` / `UNRESOLVED`); conservative thresholds; weak model labels downgraded to `UNRESOLVED`; contradiction requires aligned evidence |
 | **Trust** | Six weighted factors; interactive weights; safety gates for no evidence and prompt injection; abstain/review thresholds; component-level explainability |
 | **IOCs** | IPv4, domain, URL, MD5, SHA-1, SHA-256; refanging input; safe defanging on display; confidence and context snippets; persistence and stats |
@@ -165,16 +173,17 @@ trustrag-agent/
 ### Prerequisites
 
 - Docker Engine 24+ with Compose v2
-- A Google Gemini API key for live generation (optional for offline UI evaluation)
+- Local development: Ollama running locally with `qwen3:1.7b` pulled (see *Local development* below). Production only: a Google Gemini API key on the Render backend (never configure production to call localhost Ollama — Render cannot reach your laptop)
 
 ### 1. Configure the environment
 
 ```bash
 cp .env.example .env
-# Edit .env and set GOOGLE_API_KEY, plus a strong POSTGRES_PASSWORD.
+# Edit .env and set DATABASE_URL (Supabase PostgreSQL connection string), LLM_PROVIDER and
+# (production only) GOOGLE_API_KEY, plus a strong POSTGRES_PASSWORD for the Docker-local database.
 ```
 
-Secrets stay server-side. The frontend never receives `GOOGLE_API_KEY` or `DATABASE_URL`.
+Secrets stay server-side. The frontend never receives `GOOGLE_API_KEY` or `DATABASE_URL`. Local and production LLM configuration are deliberately separate: local development selects Ollama via `backend/.env` while production selects Gemini via the Render environment (see *Configuration*).
 
 ### 2. Start the stack
 
@@ -223,7 +232,7 @@ docker compose down -v
 
 ### Backend
 
-Requirements: Python 3.11+ (3.12 recommended).
+Requirements: Python 3.11+ (3.12 in Docker; 3.13 also verified locally), plus Ollama with `qwen3:1.7b` pulled for local model inference.
 
 ```bash
 cd backend
@@ -237,12 +246,44 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-Configuration is loaded automatically by `pydantic-settings` from `backend/.env` (when running from `backend/`) or a repository-root `.env`. Environment variables always win. Start from the template:
+Configuration is loaded automatically by `pydantic-settings` from `backend/.env` (when running from `backend/`, which is the canonical local setup) or a repository-root `.env`. Environment variables always win; `backend/.env` and root `.env` are git-ignored. Start from the template:
 
-```bash
-# from the repository root
-cp .env.example .env
+```powershell
+# from the backend directory (Windows PowerShell)
+Copy-Item .env.example .env
 ```
+
+#### Local Ollama + Supabase setup (recommended on the development laptop)
+
+1. Start Ollama and pull the model: `ollama pull qwen3:1.7b` (server on `http://localhost:11434`).
+2. In `backend/.env`, set the safe local values (placeholders only in templates — never commit this file):
+
+   ```dotenv
+   ENVIRONMENT=development
+   AUTO_CREATE_SCHEMA=false
+   LLM_PROVIDER=ollama
+   OLLAMA_BASE_URL=http://localhost:11434
+   OLLAMA_MODEL=qwen3:1.7b
+   EMBEDDING_PROVIDER=hashing
+   DATABASE_URL=postgresql+asyncpg://<user>:<password>@<supabase-host>:5432/<dbname>
+   ```
+
+   Paste the real `DATABASE_URL` (Supabase connection string, e.g. copied from the Render service environment or the Supabase dashboard → Connect flow) into `backend/.env` yourself; do not commit it. `postgres://`/`postgresql://` schemes are normalised to `postgresql+asyncpg://` automatically. Do **not** run Alembic locally — the Supabase schema already exists from production.
+3. Run the backend from `backend\` on a free port. This laptop uses **8001** because port 8000 is held by a stale uvicorn process; any free port works as long as the frontend proxy matches:
+
+   ```powershell
+   .\.venv\Scripts\Activate.ps1
+   uvicorn app.main:app --host 127.0.0.1 --port 8001
+   ```
+
+4. Point the Vite dev proxy at that backend via git-ignored `frontend/.env`:
+
+   ```dotenv
+   VITE_PROXY_TARGET=http://127.0.0.1:8001
+   VITE_API_BASE_URL=
+   ```
+
+   (`frontend/vite.config.ts` defaults `VITE_PROXY_TARGET` to `http://127.0.0.1:8000` when unset; production builds ignore the dev proxy entirely.)
 
 #### Option A - SQLite (zero install, fastest local start)
 
@@ -254,7 +295,7 @@ AUTO_CREATE_SCHEMA=true
 ```
 
 ```bash
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8001
 ```
 
 #### Option B - PostgreSQL (matches production)
@@ -268,12 +309,12 @@ AUTO_CREATE_SCHEMA=false
 
 ```bash
 alembic upgrade head
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8001
 ```
 
 `AUTO_CREATE_SCHEMA=true` is a development convenience; prefer migrations everywhere else.
 
-Health check: `curl http://127.0.0.1:8000/api/health` (or the alias `http://127.0.0.1:8000/health`). Both return the same JSON.
+Health check: `curl http://127.0.0.1:8001/api/health` (or the alias `http://127.0.0.1:8001/health`). Both return the same JSON, including `llm_provider`/`llm_model` (use 8000 instead if your backend runs there without the proxy override).
 
 ### Frontend
 
@@ -285,7 +326,7 @@ npm install
 npm run dev
 ```
 
-Vite serves <http://localhost:5173>. It proxies `/api` to `VITE_PROXY_TARGET` (default `http://127.0.0.1:8000`). Set a different target in `frontend/.env` if the backend runs elsewhere:
+Vite serves <http://localhost:5173>. It proxies `/api` to `VITE_PROXY_TARGET` (default `http://127.0.0.1:8000`; this laptop's git-ignored `frontend/.env` sets it to `http://127.0.0.1:8001`). Set a different target in `frontend/.env` if the backend runs elsewhere:
 
 ```dotenv
 VITE_PROXY_TARGET=http://127.0.0.1:8000
@@ -326,11 +367,23 @@ All settings are read from environment variables or a `.env` file (`backend/.env
 | `DB_ECHO` | `false` | SQL echo logging |
 | `AUTO_CREATE_SCHEMA` | `false` | Create tables from metadata at boot (dev only) |
 
-### Gemini
+### LLM provider (local Ollama vs production Gemini)
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GOOGLE_API_KEY` | empty | Enables live Gemini generation, verification, and embeddings |
+| `LLM_PROVIDER` | `gemini` (code default, production-safe) | `ollama` for local development (set in `backend/.env`); `gemini` on Render |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama API base URL — **never** set this on a hosted deployment |
+| `OLLAMA_MODEL` | `qwen3:1.7b` | Local model tag |
+| `OLLAMA_TIMEOUT_SECONDS` | `120` | Per-call timeout; local `.env` raises it (e.g. `240`) for CPU inference |
+| `OLLAMA_KEEP_ALIVE` | `5m` | How long Ollama keeps the model resident between calls |
+
+Local generation, claim decomposition/verification, and all three evaluation modes use the selected provider consistently. With `LLM_PROVIDER=ollama`, no Gemini call is made anywhere, including embeddings.
+
+### Gemini (production provider / rollback)
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GOOGLE_API_KEY` | empty | Enables live Gemini generation, verification, and (rollback provider only) embeddings |
 | `GEMINI_MODELS` | `gemini-3.5-flash-lite,…` | Ordered fallback chain (first answering model wins) |
 | `GEMINI_TEMPERATURE` | `0.2` | Generation temperature |
 | `GEMINI_MAX_OUTPUT_TOKENS` | `2048` | Output cap |
@@ -350,7 +403,7 @@ All settings are read from environment variables or a `.env` file (`backend/.env
 | `RETRIEVAL_BM25_K1` / `_B` | `1.5` / `0.75` | BM25 parameters |
 | `RETRIEVAL_MAX_CANDIDATES` | `20000` | Candidate cap before ranking |
 
-> The default `hashing` provider is a deterministic local feature-hashing embedder. It keeps ingestion and tests fully offline, but it is **not** a neural semantic model. For production semantic quality, set `EMBEDDING_PROVIDER=gemini` and provide `GOOGLE_API_KEY`.
+> The default `hashing` provider is a deterministic local feature-hashing embedder. It keeps ingestion and tests fully offline, but it is **not** a neural semantic model. Gemini embeddings (`EMBEDDING_PROVIDER=gemini`) are available only under the Gemini provider and are automatically ignored (hashing fallback) while `LLM_PROVIDER=ollama` is selected, so local mode never calls an external embedding API and stored 384-dim vectors stay compatible.
 
 ### Chunking, trust, and limits
 
@@ -390,6 +443,7 @@ Environment variables (Render dashboard → Environment):
 ENVIRONMENT=production
 DEBUG=false
 ALLOW_OFFLINE_LLM_FALLBACK=false
+LLM_PROVIDER=gemini
 GOOGLE_API_KEY=<your key>
 GEMINI_MODELS=gemini-3.5-flash-lite,gemini-3.8-flash
 DATABASE_URL=<managed PostgreSQL async URL>
@@ -402,6 +456,8 @@ CORS_ORIGIN_REGEX=https://([a-z0-9-]+\.)*vercel\.app
 `DATABASE_URL` may be pasted verbatim from Render (`postgres://…` or `postgresql://…`); the backend rewrites it to `postgresql+asyncpg://` at startup, so the synchronous `psycopg2` driver is never selected. `asyncpg` is pinned in `backend/requirements.txt`.
 
 Run `alembic upgrade head` as a one-off job or release step before the first deploy (`AUTO_CREATE_SCHEMA` stays `false` in production). Render's free tier sleeps when idle; the frontend health poller tolerates the cold start and re-checks on tab focus.
+
+> **Never set `LLM_PROVIDER=ollama` or a localhost `OLLAMA_BASE_URL` on Render.** The hosted backend cannot reach your laptop's Ollama. If the service is configured for manual deploys, trigger **Manual Deploy → Deploy latest commit** after pushing, then confirm `/api/meta` reports `llm_provider=gemini`.
 
 > `CORS_ORIGINS` only matters for direct browser calls to the Render URL. Because Vercel rewrites proxy `/api/*` server-side, normal UI traffic is same-origin. The regex still keeps Vercel preview deployments working if they call the API directly.
 
@@ -452,7 +508,7 @@ Base prefix: `/api`. Every response carries `X-Request-ID`. Mutating analyst act
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/health` | Liveness, database status, Gemini/fallback flags |
+| `GET` | `/api/health` | Liveness, database status, LLM provider/model + fallback flags (`llm_*`, with deprecated `gemini_*` aliases) |
 | `GET` | `/health` | Root-level alias for `/api/health` (identical JSON) |
 | `GET` | `/api/ready` | Readiness probe |
 | `GET` | `/api/meta` | Non-secret runtime configuration |
@@ -608,7 +664,7 @@ The evaluation is an **operational comparison harness**, not a peer-reviewed ben
 
 ## Testing
 
-The backend suite is independent of PostgreSQL and Gemini:
+The backend suite is independent of PostgreSQL and any live LLM provider:
 
 ```bash
 cd backend
@@ -638,7 +694,7 @@ npm run build
 
 The Vitest + React Testing Library suite covers formatting utilities, badge
 rendering, and the `useResource`/`useDebounced` hooks, including error and
-disabled states. It runs in jsdom with no backend required.
+disabled states. It runs in jsdom with no backend required. On 8 GB machines the default parallel workers can run out of memory; use `npx vitest run --maxWorkers=1` there.
 
 ---
 
@@ -668,8 +724,8 @@ For production:
 
 - **No authentication or RBAC** is included. The `X-Actor` header is self-asserted and must sit behind a trusted identity layer.
 - **TLP gating is application-level.** It is not a substitute for network segmentation or database row-level security.
-- **The default embedder is feature hashing, not a neural model.** Semantic retrieval quality improves materially with `EMBEDDING_PROVIDER=gemini`.
-- **Offline fallback is degraded by design.** It produces extractive, clearly labelled answers for local smoke testing; it is not equivalent to Gemini generation and should be disabled in production.
+- **The default embedder is feature hashing, not a neural model.** Semantic retrieval quality improves materially with `EMBEDDING_PROVIDER=gemini` (Gemini provider only; ignored under local Ollama).
+- **Offline fallback is degraded by design.** It produces extractive, clearly labelled answers for local smoke testing; it is not equivalent to model generation (Gemini in production, local Ollama in development) and should be disabled in production.
 - **Claim verification depends on the model's decomposition and entailment quality.** Conservative thresholds reduce false support but can increase `UNRESOLVED`.
 - **Trust scores are decision support, not ground truth.** They encode configured heuristics and analyst-assessed metadata, not a certified risk model.
 - **The ATT&CK catalogue is a curated authentic subset** of the Enterprise matrix (14 tactics, 149 techniques), not a live sync of every ATT&CK release.
@@ -696,9 +752,13 @@ docker compose exec backend alembic current
 
 The startup seed logs an error and lets the API run in a degraded state. Confirm `SEED_MITRE=true`, migrations are applied, and the backend can write to PostgreSQL. Re-run the backend after fixing the database.
 
-### `Gemini not configured` in the footer
+### LLM "not configured" in the footer
 
-`GOOGLE_API_KEY` is unset or blank. Live generation/verification requires a key. Ingestion, retrieval, IOC extraction, ATT&CK mapping, audit, and dashboard views work without it; generation uses the offline fallback when enabled.
+The footer reflects the selected provider from `/api/health` (`llm_provider`/`llm_configured`). Locally, verify `LLM_PROVIDER=ollama`, `OLLAMA_BASE_URL=http://localhost:11434`, `OLLAMA_MODEL=qwen3:1.7b` in `backend/.env`, that Ollama is running (`ollama pull qwen3:1.7b`), and that uvicorn was started **from `backend\`** so `backend/.env` is loaded. In production it means `GOOGLE_API_KEY` is unset on Render. Ingestion, retrieval, IOC extraction, ATT&CK mapping, audit, and dashboard views work without a provider; generation uses the labelled offline fallback when enabled.
+
+### Local backend cannot connect to the database (`localhost:5432` refused)
+
+No `DATABASE_URL` was supplied, so the development default (local PostgreSQL) is used. Create `backend/.env` from the template and paste the real Supabase connection string (from Render's environment or the Supabase dashboard) — see *Local Ollama + Supabase setup* above. Never commit that file.
 
 ### Frontend shows `API offline`
 

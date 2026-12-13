@@ -50,7 +50,7 @@ Core workflows map to the UI routes:
 - Ingest PDF/TXT/Markdown with duplicate detection (SHA-256) and TLP labels.
 - Section-aware chunking with page references and persisted embeddings.
 - Hybrid retrieval: BM25 + cosine similarity over dual vectors, TLP ceiling.
-- Evidence-grounded generation through Gemini with an offline extractive fallback.
+- Evidence-grounded generation through the configured LLM provider with an offline extractive fallback.
 - Claim extraction and per-claim verification (supported / contradicted / unresolved).
 - Six-factor trust scoring with abstain/review thresholds.
 - Prompt-injection heuristics and evidence sanitisation.
@@ -76,8 +76,9 @@ Core workflows map to the UI routes:
 - User accounts, RBAC, and multi-tenant isolation (single-analyst workspace,
   actor identity carried in `X-Actor`).
 - A trained ML model. The AI subsystem is an **inference-time RAG pipeline**
-  over a hosted LLM plus a deterministic local embedder; there is no training
-  data, checkpoint, or fine-tuning workflow to manage.
+  over a configured LLM provider (Gemini in production, local Ollama
+  `qwen3:1.7b` in development) plus a deterministic local embedder; there is no
+  training data, checkpoint, or fine-tuning workflow to manage.
 - Background job queue. Evaluation runs are bounded and executed inline; adding
   a queue without a measured need would add infrastructure the project does not
   require.
@@ -99,11 +100,11 @@ Core workflows map to the UI routes:
 │            claim, trust, injection, ioc, mitre, audit, evaluation │
 │  models/schemas: SQLAlchemy ORM + Pydantic contracts              │
 └───────────┬───────────────────────────────────┬──────────────────┘
-            │ asyncpg                           │ google-genai (server only)
+            │ asyncpg                           │ LLM provider (server only, selected by LLM_PROVIDER)
 ┌───────────▼──────────────┐        ┌───────────▼──────────────────┐
-│ PostgreSQL               │        │ Gemini API                   │
-│ 10 tables, Alembic       │        │ generation + optional        │
-│ JSONB vectors/metadata   │        │ embeddings                   │
+│ PostgreSQL (Supabase)    │        │ Gemini API (production) or   │
+│ 10 tables, Alembic       │        │ local Ollama qwen3:1.7b      │
+│ JSONB vectors/metadata   │        │ (development only, loopback) │
 └──────────────────────────┘        └──────────────────────────────┘
 ```
 
@@ -155,9 +156,13 @@ changes are required.
 The "AI" here is a retrieval-and-verification pipeline, not a trained model
 artifact:
 
-- embeddings come from a deterministic local hashing embedder or a hosted
-  embedding endpoint;
-- generation and claim verification call a hosted LLM with explicit prompts;
+- embeddings come from a deterministic local hashing embedder (default everywhere)
+  or, under the Gemini provider only, a hosted embedding endpoint;
+- generation and claim verification call the configured LLM provider
+  (`services/llm_service.py` factory → `gemini_service.py` or `ollama_service.py`)
+  with explicit prompts; local Ollama mode never calls an external inference or
+  embedding API, and the code default (`gemini`) keeps hosted deployments safe
+  from accidentally targeting a localhost Ollama;
 - trust scoring is deterministic arithmetic.
 
 Running that as a second network service would add a hop, a second deployment,
@@ -178,7 +183,7 @@ POST /api/documents (multipart)
   → validate size/type → SHA-256 duplicate check
   → extract text (pypdf or plain text)
   → section-aware chunking (size/overlap/minimum)
-  → embed chunks (hashing or Gemini)
+  → embed chunks (hashing by default; Gemini embeddings only under the Gemini provider)
   → persist Document + Chunks (single transaction)
   → extract IOCs → audit event
 ```
@@ -190,7 +195,7 @@ POST /api/gemini/generate
   → hybrid retrieval (BM25 + cosine, TLP ceiling)
   → injection assessment over question + evidence
   → sanitise evidence → prompt with <UNTRUSTED_CTI_EVIDENCE>
-  → Gemini generate (model fallback chain, timeout, retries)
+  → provider generate (Gemini fallback chain in production; sequential Ollama call locally)
   → citation coverage + quick entailment + model confidence
   → trust score → persist Generation
   → response: answer, evidence, injection, trust, warnings
@@ -212,7 +217,13 @@ POST /api/gemini/verify-claims
 All configuration is environment-based (`backend/app/core/config.py`).
 
 - `DATABASE_URL` is normalised to `postgresql+asyncpg://` for `postgres://`,
-  `postgresql://`, and `postgresql+psycopg2://` inputs.
+  `postgresql://`, and `postgresql+psycopg2://` inputs. Settings load from
+  `backend/.env` when uvicorn runs in `backend/` (then repo-root `.env`);
+  process environment variables win over both files.
+- `LLM_PROVIDER` selects inference: code default `gemini` (production-safe for
+  Render); local `backend/.env` sets `ollama` with
+  `OLLAMA_BASE_URL=http://localhost:11434` and `OLLAMA_MODEL=qwen3:1.7b`.
+  Hosted deployments must never point at localhost Ollama.
 - `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) is server-side only. It is never
   returned by `/api/meta` and never embedded in the frontend bundle.
 - `VITE_API_BASE_URL` stays empty in production so the browser calls
@@ -226,7 +237,7 @@ All configuration is environment-based (`backend/app/core/config.py`).
 | Health poller: 5 s timeout, 2-strike offline, recheck on focus/visibility | A single slow probe should not flip the UI offline |
 | Offline extractive fallback | Keeps the product honest and usable without an API key |
 | `INSUFFICIENT_EVIDENCE` abstention | Correct behaviour when retrieval finds nothing |
-| Startup pre-warm of DB pool and Gemini client | Avoids a slow first health probe / blocked event loop |
+| Startup pre-warm of DB pool and LLM provider (SDK import or Ollama reachability) | Avoids a slow first health probe / blocked event loop |
 | Alembic before Uvicorn in the container | Schema is ready before traffic arrives |
 | Free-tier Render cold starts documented | Vercel can time out before Render wakes; mitigated by an uptime monitor |
 
@@ -234,7 +245,8 @@ All configuration is environment-based (`backend/app/core/config.py`).
 
 - Single-workspace trust model: `X-Actor` is self-declared, not authenticated.
 - No rate limiting; the API is intended for a controlled analyst deployment.
-- Evaluation runs execute inline and can take tens of seconds with a live LLM.
+- Evaluation runs execute inline (nine sequential provider calls) and can take
+  several minutes with a live LLM — longer under local CPU inference.
 - Embeddings are stored as JSONB, so similarity is computed in the application
   after a bounded candidate fetch. This is appropriate for the current corpus
   size; `pgvector` is the upgrade path when the corpus grows.

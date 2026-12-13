@@ -29,7 +29,8 @@ proxy headers. It runs as a non-root `trustrag` user.
 
 | Variable | Notes |
 | --- | --- |
-| `DATABASE_URL` | Render PostgreSQL URL. `postgres://` and `postgresql://` are normalised to `postgresql+asyncpg://` automatically. |
+| `DATABASE_URL` | Supabase PostgreSQL URL (Render service env). `postgres://` and `postgresql://` are normalised to `postgresql+asyncpg://` automatically. |
+| `LLM_PROVIDER` | **`gemini`** in production. Never `ollama`/localhost here — Render cannot reach a laptop-local Ollama server. |
 | `GOOGLE_API_KEY` | Server-side only. Omit to run in labelled offline extractive mode. |
 | `ENVIRONMENT` | `production` |
 | `CORS_ORIGINS` | Comma-separated explicit origins, e.g. the Vercel domain |
@@ -125,8 +126,8 @@ curl -s -i -X OPTIONS https://trustrag-api-glcf.onrender.com/api/health \
 ## 4. Release checklist
 
 1. `cd backend && pytest -q`
-2. `cd frontend && npm run typecheck && npm test && npm run build`
-3. Push to `main`; Vercel auto-deploys, Render redeploys when configured.
+2. `cd frontend && npm run typecheck && npm test && npm run build` (on 8 GB machines use `npx vitest run --maxWorkers=1`)
+3. Push to `main`; Vercel auto-deploys. If the Render service uses manual deploys, trigger **Manual Deploy → Deploy latest commit**, then confirm `/api/meta` reports `llm_provider=gemini`.
 4. Confirm Render logs show `alembic upgrade head` success and
    `Application startup complete`.
 5. Run the verification commands above.
@@ -142,22 +143,41 @@ curl -s -i -X OPTIONS https://trustrag-api-glcf.onrender.com/api/health \
 - **Config:** rewrite changes take effect on the next deployment; revert the
   commit and redeploy.
 
-## 6. Local production-like run
+## 6. Local development run (Ollama + Supabase)
 
-```bash
-# backend
+Local development differs from production only in provider selection and ports;
+the database is the same Supabase PostgreSQL (schema already exists — do not
+run migrations locally).
+
+```powershell
+# 1. Ollama (separate terminal): ollama pull qwen3:1.7b  # serves http://localhost:11434
+
+# 2. backend/.env (git-ignored, created from backend/.env.example) contains e.g.:
+#    ENVIRONMENT=development
+#    AUTO_CREATE_SCHEMA=false
+#    LLM_PROVIDER=ollama
+#    OLLAMA_BASE_URL=http://localhost:11434
+#    OLLAMA_MODEL=qwen3:1.7b
+#    EMBEDDING_PROVIDER=hashing
+#    DATABASE_URL=postgresql+asyncpg://<user>:<password>@<supabase-host>:5432/<dbname>   (paste real value; never commit)
+
+# backend (note: run from backend\ so backend/.env is loaded; use a free port.
+# The development laptop uses 8001 because 8000 is held by a stale process.)
 cd backend
 python -m venv .venv
-.venv\Scripts\activate          # Windows
-pip install -r requirements.txt
-alembic upgrade head
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+.\.venv\Scripts\activate
+pip install -r requirements-dev.txt
+uvicorn app.main:app --host 127.0.0.1 --port 8001
 
-# frontend
+# frontend/.env (git-ignored): VITE_PROXY_TARGET=http://127.0.0.1:8001
 cd frontend
 npm ci
-npm run dev                     # proxies /api to 127.0.0.1:8000
+npm run dev                     # http://localhost:5173, proxies /api to the backend above
 ```
+
+Production-like local run (Docker stack / port 8000) remains available via
+`docker compose up --build` and the `backend/Dockerfile` path used by Render;
+see the root README *Local development* section for the SQLite alternative.
 
 Optional full stack:
 

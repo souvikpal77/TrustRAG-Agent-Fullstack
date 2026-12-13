@@ -45,7 +45,7 @@ stack trace, SQL, credentials, or upstream response bodies.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/health` | Liveness, database status, version, Gemini/fallback flags |
+| `GET` | `/api/health` | Liveness, database status, version, LLM provider/model + fallback flags (`llm_*`; deprecated `gemini_*` aliases mirror them) |
 | `GET` | `/health` | Root alias of `/api/health` (hidden from schema) |
 | `GET` | `/api/ready` | Readiness probe (database only) |
 | `GET` | `/api/meta` | Non-secret runtime configuration |
@@ -85,11 +85,16 @@ ceiling are excluded before scoring.
 | `GET` | `/api/gemini/generations` | `page`, `page_size`, `q` | `Paginated<GenerationSummary>` |
 | `GET` | `/api/gemini/generations/{id}` | — | `GenerationDetail` |
 
+The `/api/gemini/*` route names are retained for contract compatibility; the
+actual provider is selected server-side by `LLM_PROVIDER` (Gemini in
+production, local Ollama `qwen3:1.7b` in development) and reported per-response
+as `model_used`.
+
 `GenerateResponse` includes: answer, model used, `degraded`, latency, evidence
 list, injection assessment, trust score/breakdown, citation coverage, warnings,
-and `generation_id` when persisted. With no API key the service returns a
-labelled offline extractive answer and `degraded: true`; it does not pretend a
-model produced it.
+and `generation_id` when persisted. With no provider configured/reachable the
+service returns a labelled offline extractive answer and `degraded: true`; it
+does not pretend a model produced it.
 
 ## Trust
 
